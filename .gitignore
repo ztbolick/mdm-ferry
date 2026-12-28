@@ -1,0 +1,11 @@
+.venv/
+computers.json
+db.json
+retire_serials.txt
+*.log
+*.pkg
+dist/
+.DS_Store
+.env
+!requirements.txt
+__pycache__/
