@@ -9,6 +9,39 @@ MIGRATE_SH="$REPO_DIR/mac/migrate.sh"
 BUILD_DIR=$(mktemp -d)
 trap 'rm -rf "$BUILD_DIR"' EXIT
 
+# Prints why the direction set in a migrate.sh can't be built, nothing if it can
+direction_error() {
+	local old new side mdm host old_host="" new_host=""
+	old=$(sed -n 's/^readonly OLD_MDM="\(.*\)"$/\1/p' "$1")
+	new=$(sed -n 's/^readonly NEW_MDM="\(.*\)"$/\1/p' "$1")
+	for mdm in "$old" "$new"; do
+		case "$mdm" in
+			Addigy | Intune | SimpleMDM | Jamf | Fleet) ;;
+			*) old="$new" ;;
+		esac
+	done
+	if [[ "$old" == "$new" ]]; then
+		echo "OLD_MDM and NEW_MDM must be two different names from Addigy, Intune, SimpleMDM, Jamf and Fleet"
+		return
+	fi
+	for side in OLD NEW; do
+		mdm="$old"
+		[[ "$side" == NEW ]] && mdm="$new"
+		[[ "$mdm" == SimpleMDM || "$mdm" == Jamf || "$mdm" == Fleet ]] || continue
+		host=$(sed -n "s/^readonly ${side}_MDM_HOST=\"\(.*\)\"$/\1/p" "$1")
+		if ! [[ "$host" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]]; then
+			echo "${side}_MDM_HOST must be the $mdm server's hostname"
+			return
+		fi
+		host=".$(echo "$host" | tr '[:upper:]' '[:lower:]')"
+		[[ "$side" == OLD ]] && old_host="$host"
+		[[ "$side" == NEW ]] && new_host="$host"
+	done
+	if [[ -n "$old_host" && -n "$new_host" ]] && [[ "$old_host" == *"$new_host" || "$new_host" == *"$old_host" ]]; then
+		echo "OLD_MDM_HOST and NEW_MDM_HOST must not be the same host or one inside the other"
+	fi
+}
+
 if grep -q '^readonly API_KEY=""' "$MIGRATE_SH"; then
 	echo "API_KEY is not set in mac/migrate.sh; set it and rebuild the migration package first (see README)" >&2
 	exit 1
@@ -19,15 +52,16 @@ if ! grep -q '^readonly API_URL="https://' "$MIGRATE_SH"; then
 fi
 OLD_MDM=$(sed -n 's/^readonly OLD_MDM="\(.*\)"$/\1/p' "$MIGRATE_SH")
 NEW_MDM=$(sed -n 's/^readonly NEW_MDM="\(.*\)"$/\1/p' "$MIGRATE_SH")
-if [[ "$OLD_MDM $NEW_MDM" != "Addigy Intune" && "$OLD_MDM $NEW_MDM" != "Intune Addigy" ]]; then
-	echo "OLD_MDM and NEW_MDM in mac/migrate.sh must be Addigy and Intune (either order); set them and rebuild the migration package first (see README)" >&2
+problem=$(direction_error "$MIGRATE_SH")
+if [[ -n "$problem" ]]; then
+	echo "$problem in mac/migrate.sh; set it and rebuild the migration package first (see README)" >&2
 	exit 1
 fi
 
-# The state folder for the direction: Intune to Addigy uses its own subfolder
+# The same state folder as migrate.sh: every direction but Addigy to Intune has its own
 STATE_DIR="/Library/Application Support/MdmFerry"
-if [[ "$NEW_MDM" == "Addigy" ]]; then
-	STATE_DIR="$STATE_DIR/IntuneToAddigy"
+if [[ "$OLD_MDM $NEW_MDM" != "Addigy Intune" ]]; then
+	STATE_DIR="$STATE_DIR/${OLD_MDM}To${NEW_MDM}"
 fi
 
 MIGRATION_PKG_NAME="MigrateTo${NEW_MDM}Forced_1.1.pkg"

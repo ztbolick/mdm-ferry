@@ -17,9 +17,9 @@ export function parseDb(db) {
     const started = parseTime(record.unenrollTime)
     const finished = parseTime(record.deleteTime)
     const minutes = started && finished ? (finished - started) / 60000 : null
-    // A missing oldMdm means the Mac left Addigy for Intune
-    const oldMdm = record.oldMdm === 'Intune' ? 'Intune' : 'Addigy'
-    const newMdm = oldMdm === 'Intune' ? 'Addigy' : 'Intune'
+    // A missing oldMdm means the Mac left Addigy. Older records have no newMdm: they went between Addigy and Intune
+    const oldMdm = record.oldMdm || 'Addigy'
+    const newMdm = record.newMdm || { Addigy: 'Intune', Intune: 'Addigy' }[oldMdm] || 'Unknown'
     return {
       id,
       oldMdm,

@@ -1,6 +1,6 @@
 # Migration dashboard
 
-Shows which Macs have finished migrating between Addigy and Intune, in either direction, and which have not. Each Mac's row shows its direction, such as `Intune → Addigy`. Records without an `oldMdm` field are read as `Addigy → Intune`.
+Shows which Macs have finished migrating between MDMs (Addigy, Intune, SimpleMDM, Jamf and Fleet) and which have not. Each Mac's row shows its direction, such as `Jamf → Intune`, taken from the record's `oldMdm` and `newMdm`. A record without `oldMdm` left Addigy. A record without `newMdm` is read as Addigy to Intune or Intune to Addigy.
 
 ```
 npm install

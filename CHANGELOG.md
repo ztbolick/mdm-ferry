@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+- **SimpleMDM, Jamf Pro and Fleet.** Macs can move from and to them, as well as Addigy and Intune, between any two. Built from their public API docs and covered by automated tests, but NOT yet piloted against live tenants: pilot first. See `docs/other-mdms.md`.
+- **New flags.** `OLD_MDM_HOST` and `NEW_MDM_HOST` in `migrate.sh`, required for SimpleMDM, Jamf and Fleet. These are told apart by the server in `profiles status -type enrollment`; an unreadable status counts as not moved.
+- **Upgrading: update the server first.** `migrate.sh` now sends `mdm` and `new_mdm` on every call, and an older server ignores them.
+- **Server.** New optional settings `SIMPLEMDM_API_KEY`, `JAMF_URL`/`JAMF_CLIENT_ID`/`JAMF_CLIENT_SECRET` and `FLEET_URL`/`FLEET_API_TOKEN`. `/retire` and `/finish` take `mdm` (default `Intune`), and `retire_serials.txt` applies to every MDM `/retire` handles. Records store `newMdm`. Jamf Pro needs 11.30 or newer.
+- **State folders.** Addigy to Intune state stays in the MdmFerry folder. Every other direction has a subfolder named `<Old>To<New>`, and a migration clears the state of the other directions.
+- **Dashboard** shows each record's old and new MDM.
+
 ## 1.1 - Both directions
 - **New layout.** Scripts are now in `mac/`, `build/` and `server/`, the dashboard in `dashboard/` (was `migration-status/`) and the docs in `docs/` (images too). Renamed: `userPrompt.sh` to `mac/user_prompt.sh` (still installed on Macs as `userPrompt.sh`), `reFilevault.sh` to `mac/redo_filevault.sh`, `simple_launchdaemon_creator.sh` to `build/build_migration_package.sh`, `migrationApi.py` to `server/migration_api.py`, `test_migrationApi.py` to `server/test_migration_api.py`. Builds write to `dist/`, and the migration package builds with no prompts. Re-running `setup_server.sh` removes the old `/opt/mdmferry/migrationApi.py`.
 - **Upgrading: set the flags or the builds stop.** `OLD_MDM` and `NEW_MDM` at the top of `migrate.sh` ship empty. Set them to `Addigy`/`Intune` or `Intune`/`Addigy`. `simple_launchdaemon_creator.sh`, `build_prompt_packages.sh` and `userPrompt.sh` stop with an error until they are a valid pair, and `migrate.sh` exits without changing anything.

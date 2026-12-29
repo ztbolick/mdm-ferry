@@ -2,7 +2,7 @@
 
 ###################################################################
 ## Script Name    : migrate.sh
-## Description    : This script will migrate devices between Addigy and Intune
+## Description    : This script will migrate devices between Addigy, Intune, SimpleMDM, Jamf Pro and Fleet
 ## Author         : Zac Bolick
 ## GitHub         : https://github.com/ztbolick
 ## Version        : V1.1
@@ -21,9 +21,13 @@ readonly MAX_RETRY_ATTEMPTS=3
 readonly API_KEY=""
 # Required: set before building, your web server's https:// address (no trailing slash)
 readonly API_URL=""
-# Required: set before building. Addigy to Intune, or Intune to Addigy
+# Required: set before building. Two different names from Addigy, Intune, SimpleMDM, Jamf and Fleet
 readonly OLD_MDM=""
 readonly NEW_MDM=""
+# Required for SimpleMDM, Jamf and Fleet, ignored for Addigy and Intune: the MDM server's
+# hostname or parent domain, e.g. yourcompany.jamfcloud.com or simplemdm.com
+readonly OLD_MDM_HOST=""
+readonly NEW_MDM_HOST=""
 readonly COMPANY_PORTAL_TIMEOUT=310
 readonly COMPANY_PORTAL_POLL_INTERVAL=10
 readonly PROFILE_DROP_INTERVAL=30
@@ -40,11 +44,11 @@ readonly ADDIGY_AGENT_TIMEOUT=1800
 readonly LOG_DIRECTORY="/Library/Logs/MdmFerry/com.mdmferry.migrate.log"
 readonly MDMFERRY_DIR="/Library/Application Support/MdmFerry"
 readonly PROGRESS_FILE="$MDMFERRY_DIR/progress.log"
-# Intune to Addigy state lives in a subfolder so the two directions never share files
-if [[ "$OLD_MDM" == Intune ]]; then
-	readonly STATE_DIR="$MDMFERRY_DIR/IntuneToAddigy"
-else
+# Every direction but Addigy to Intune keeps its state in a subfolder, so directions never share files
+if [[ "$OLD_MDM:$NEW_MDM" == Addigy:Intune ]]; then
 	readonly STATE_DIR="$MDMFERRY_DIR"
+else
+	readonly STATE_DIR="$MDMFERRY_DIR/${OLD_MDM}To${NEW_MDM}"
 fi
 readonly MIGRATION_DONE_FILE="$STATE_DIR/migrationDone.txt"
 readonly FILEVAULT_DONE_FILE="$STATE_DIR/rotatedFileVault.txt"
@@ -57,11 +61,11 @@ readonly COMPANY_PORTAL="/Applications/Company Portal.app"
 readonly DIALOG_APP="/Library/Application Support/Dialog/Dialog.app"
 readonly DIALOG="/usr/local/bin/dialog"
 readonly SOPHOS="/Library/Application Support/Sophos/saas/Installer.app/Contents/MacOS/tools/InstallationDeployer"
-# Company Portal is deleted when going Intune to Addigy, so that direction uses a built-in icon
-if [[ "$OLD_MDM" == Intune ]]; then
-	readonly DIALOG_ICON="SF=arrow.triangle.2.circlepath"
-else
+# Company Portal's icon only fits Addigy to Intune; every other direction uses a built-in one
+if [[ "$OLD_MDM:$NEW_MDM" == Addigy:Intune ]]; then
 	readonly DIALOG_ICON="$COMPANY_PORTAL"
+else
+	readonly DIALOG_ICON="SF=arrow.triangle.2.circlepath"
 fi
 
 # URLs
@@ -87,9 +91,11 @@ readonly EXIT_FILEVAULT_FAILED=8
 ####        GLOBAL VARIABLES     ####
 ####################################
 
-# MDM status flags
-has_addigy_mdm=true
-has_intune_mdm=true
+# MDM status: present, absent or unknown
+old_mdm_state=unknown
+new_mdm_state=unknown
+# none, unknown or the MDM server's host
+enrollment_status=unknown
 
 # System information
 logged_in_user=""
@@ -184,11 +190,18 @@ function ensure_mdmferry_directory() {
 }
 
 function clear_other_direction_state() {
-	if [[ "$OLD_MDM" == Intune ]]; then
-		# Addigy to Intune state lives directly in MdmFerry
+	local names=(Addigy Intune SimpleMDM Jamf Fleet)
+	local old new
+	for old in "${names[@]}"; do
+		for new in "${names[@]}"; do
+			if [[ "$old" != "$new" && "$STATE_DIR" != "$MDMFERRY_DIR/${old}To${new}" ]]; then
+				rm -rf "$MDMFERRY_DIR/${old}To${new}"
+			fi
+		done
+	done
+	# Addigy to Intune state lives directly in MdmFerry
+	if [[ "$STATE_DIR" != "$MDMFERRY_DIR" ]]; then
 		rm -f "$MDMFERRY_DIR/migrationDone.txt" "$MDMFERRY_DIR/rotatedFileVault.txt" "$MDMFERRY_DIR/agentID.txt" "$MDMFERRY_DIR/agentReported.txt" "$MDMFERRY_DIR/promptStart.txt"
-	else
-		rm -rf "$MDMFERRY_DIR/IntuneToAddigy"
 	fi
 }
 
@@ -321,38 +334,111 @@ function uninstall_sophos() {
 ####        MDM MANAGEMENT       ####
 ####################################
 
-function has_old_mdm() {
-	if [[ "$OLD_MDM" == Addigy ]]; then
-		[[ $has_addigy_mdm == true ]]
-	else
-		[[ $has_intune_mdm == true ]]
+function is_mdm_name() {
+	case "$1" in
+		Addigy | Intune | SimpleMDM | Jamf | Fleet) return 0 ;;
+	esac
+	return 1
+}
+
+# These are told apart by the server address in the enrollment status, not by a profile name
+function uses_server_host() {
+	[[ "$1" == SimpleMDM || "$1" == Jamf || "$1" == Fleet ]]
+}
+
+function is_plain_hostname() {
+	[[ "$1" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]]
+}
+
+# Prints the host of an http(s) URL without any port, fails if there isn't a plain one
+function url_host() {
+	local host="$1"
+	[[ "$host" == http://* || "$host" == https://* ]] || return 1
+	host=${host#*://}
+	host=${host%%[/?#]*}
+	host=${host##*@}
+	host=${host%%:*}
+	host=${host%.}
+	is_plain_hostname "$host" || return 1
+	echo "$host"
+}
+
+# True when host $1 is $2 or a subdomain of it, compared literally and ignoring case
+function host_matches() {
+	local actual expected
+	actual=$(echo "$1" | tr '[:upper:]' '[:lower:]')
+	expected=$(echo "$2" | tr '[:upper:]' '[:lower:]')
+	[[ -n "$expected" ]] && [[ "$actual" == "$expected" || "$actual" == *".$expected" ]]
+}
+
+# Sets enrollment_status to none, unknown or the MDM server's host
+function read_enrollment_status() {
+	local output url host
+	enrollment_status=unknown
+	output=$(/usr/bin/profiles status -type enrollment 2>/dev/null) || return 0
+	if echo "$output" | grep -q '^[[:space:]]*MDM enrollment:[[:space:]]*No[[:space:]]*$'; then
+		enrollment_status=none
+	elif echo "$output" | grep -q '^[[:space:]]*MDM enrollment:[[:space:]]*Yes'; then
+		url=$(echo "$output" | sed -n 's/^[[:space:]]*MDM server:[[:space:]]*//p' | head -n 1)
+		if host=$(url_host "$url"); then
+			enrollment_status="$host"
+		fi
 	fi
+}
+
+# mdm_state <name> <host>: prints present, absent or unknown
+function mdm_state() {
+	local profile
+	case "$1" in
+		Addigy) profile=com.github.addigy.mdm.mdm ;;
+		Intune) profile=Microsoft.Profiles.MDM ;;
+		*)
+			case "$enrollment_status" in
+				unknown) echo unknown ;;
+				none) echo absent ;;
+				*)
+					if host_matches "$enrollment_status" "$2"; then
+						echo present
+					else
+						echo absent
+					fi
+					;;
+			esac
+			return 0
+			;;
+	esac
+	if profiles list | grep -q "$profile"; then
+		echo present
+	else
+		echo absent
+	fi
+}
+
+# Unreadable status counts as still in the old MDM and not yet in the new one
+function has_old_mdm() {
+	[[ $old_mdm_state != absent ]]
 }
 
 function has_new_mdm() {
-	if [[ "$NEW_MDM" == Addigy ]]; then
-		[[ $has_addigy_mdm == true ]]
-	else
-		[[ $has_intune_mdm == true ]]
-	fi
+	[[ $new_mdm_state == present ]]
 }
 
 function check_mdm_status() {
-	has_addigy_mdm=true
-	has_intune_mdm=true
-
-	# Check for Addigy MDM profile
-	if ! profiles list | grep -q com.github.addigy.mdm.mdm; then
-		has_addigy_mdm=false
+	if uses_server_host "$OLD_MDM" || uses_server_host "$NEW_MDM"; then
+		read_enrollment_status
 	fi
-
-	# Check for Intune MDM profile
-	if ! profiles list | grep -q Microsoft.Profiles.MDM; then
-		has_intune_mdm=false
+	old_mdm_state=$(mdm_state "$OLD_MDM" "$OLD_MDM_HOST")
+	new_mdm_state=$(mdm_state "$NEW_MDM" "$NEW_MDM_HOST")
+	# Enrolled somewhere that is neither MDM: most likely a wrong OLD_MDM_HOST, so don't assume the Mac left
+	if uses_server_host "$OLD_MDM" && [[ $old_mdm_state == absent && $new_mdm_state != present && $enrollment_status != none ]]; then
+		old_mdm_state=unknown
 	fi
 
 	if [[ "${1:-}" != quiet ]]; then
-		write_log "MDM Status - Addigy: $has_addigy_mdm, Intune: $has_intune_mdm"
+		write_log "MDM Status - $OLD_MDM (old): $old_mdm_state, $NEW_MDM (new): $new_mdm_state"
+		if [[ $old_mdm_state == unknown || $new_mdm_state == unknown ]]; then
+			write_log "WARNING: Could not tell which MDM this Mac is in (enrollment status: $enrollment_status), assuming it has not moved. Check OLD_MDM_HOST and NEW_MDM_HOST"
+		fi
 	fi
 }
 
@@ -361,7 +447,7 @@ function drop_addigy_profiles() {
 	write_log "Attempt: $drop_profile_tries"
 	set_progress_step "$STEP_PROFILES" wait
 
-	while [[ $has_addigy_mdm == true ]]; do
+	while has_old_mdm; do
 		write_log "Sending unenroll request to Addigy"
 		call_api unenroll || true
 
@@ -387,6 +473,8 @@ function call_api() {
 		--data-urlencode "agent_ids=$agent_id" \
 		--data-urlencode "user=$logged_in_user" \
 		--data-urlencode "date=$timestamp" \
+		--data-urlencode "mdm=$OLD_MDM" \
+		--data-urlencode "new_mdm=$NEW_MDM" \
 		"$API_URL/$endpoint" 2>&1 <<<"X-API-Key: $API_KEY") && [[ $output =~ $success_pattern ]]; then
 		return 0
 	fi
@@ -436,19 +524,30 @@ function remove_addigy_agent() {
 }
 
 ####################################
-####        INTUNE TO ADDIGY     ####
+####  ADE ENROLLMENT AND RETIRE  ####
 ####################################
+
+# True when the Apple Business lookup in $1 points at the new MDM
+function assigned_to_new_mdm() {
+	local url host
+	if [[ "$NEW_MDM" == Addigy ]]; then
+		echo "$1" | grep ConfigurationURL | grep -qi addigy
+		return
+	fi
+	url=$(echo "$1" | grep ConfigurationURL | grep -o -E 'https?://[^"; ]+' | head -n 1)
+	host=$(url_host "$url") && host_matches "$host" "$NEW_MDM_HOST"
+}
 
 function check_ade_assignment() {
 	local output configuration_url
 	while true; do
 		output=$(/usr/bin/profiles show -type enrollment 2>&1)
-		if echo "$output" | grep ConfigurationURL | grep -qi addigy; then
-			write_log "This Mac is assigned to Addigy in Apple Business"
+		if assigned_to_new_mdm "$output"; then
+			write_log "This Mac is assigned to $NEW_MDM in Apple Business"
 			return 0
 		fi
 
-		write_log "This Mac is not assigned to Addigy in Apple Business yet; it stays in Intune"
+		write_log "This Mac is not assigned to $NEW_MDM in Apple Business yet; it stays in $OLD_MDM"
 		configuration_url=$(echo "$output" | grep ConfigurationURL | head -n 1)
 		if [[ -n "$configuration_url" ]]; then
 			write_log "$configuration_url"
@@ -458,20 +557,21 @@ function check_ade_assignment() {
 	done
 }
 
-function drop_intune_profile() {
-	log_section "Dropping Intune MDM Profiles"
+# Leaves any MDM but Addigy, through the server's /retire
+function drop_retired_profile() {
+	log_section "Dropping $OLD_MDM MDM Profiles"
 	write_log "Attempt: $drop_profile_tries"
 	set_progress_step "$STEP_PROFILES" wait
 
 	local requested_at
-	while [[ $has_intune_mdm == true ]]; do
+	while has_old_mdm; do
 		requested_at=0
 		if [[ -f "$RETIRE_REQUESTED_FILE" ]]; then
 			requested_at=$(stat -f %m "$RETIRE_REQUESTED_FILE")
 		fi
 
 		if [[ $(($(date +%s) - requested_at)) -ge $RETIRE_RETRY_INTERVAL ]]; then
-			write_log "Sending retire request to Intune"
+			write_log "Sending retire request to $OLD_MDM"
 			if call_api retire; then
 				touch "$RETIRE_REQUESTED_FILE"
 			fi
@@ -482,25 +582,25 @@ function drop_intune_profile() {
 		check_mdm_status quiet
 	done
 
-	write_log "Successfully dropped Intune MDM profiles"
+	write_log "Successfully dropped $OLD_MDM MDM profiles"
 	rm -f "$RETIRE_REQUESTED_FILE"
 	set_progress_step "$STEP_PROFILES" success
 }
 
-function enroll_in_addigy() {
-	log_section "Enrolling in Addigy"
+function enroll_with_ade() {
+	log_section "Enrolling in $NEW_MDM"
 	set_progress_step "$STEP_ENROLL" wait
 
 	local enroll_log="$MDMFERRY_DIR/enroll.log" waited
-	while [[ $has_addigy_mdm != true ]]; do
+	while ! has_new_mdm; do
 		write_log "Renewing enrollment profile"
 		/usr/bin/profiles renew -type enrollment >>"$LOG_DIRECTORY" 2>&1
 
 		# Non-blocking prompt, closed with quit: once polling ends
 		: >"$enroll_log"
 		"$DIALOG" \
-			--title "Enroll in Addigy" \
-			--message "Your Mac needs to be enrolled in Addigy. Follow the Remote Management screen, or click the Device Enrollment notification and allow it in System Settings. You may be asked for your Mac password." \
+			--title "Enroll in $NEW_MDM" \
+			--message "Your Mac needs to be enrolled in $NEW_MDM. Follow the Remote Management screen, or click the Device Enrollment notification and allow it in System Settings. You may be asked for your Mac password." \
 			--icon "$DIALOG_ICON" \
 			--button1text "OK" \
 			--moveable \
@@ -509,7 +609,8 @@ function enroll_in_addigy() {
 		disown $!
 
 		waited=0
-		while [[ $has_addigy_mdm != true && $has_intune_mdm != true ]] && [[ $waited -lt $ENROLL_RETRY_INTERVAL ]]; do
+		# Only a confirmed return to the old MDM stops the wait, not an unreadable status
+		while ! has_new_mdm && [[ $old_mdm_state != present ]] && [[ $waited -lt $ENROLL_RETRY_INTERVAL ]]; do
 			sleep $ENROLL_POLL_INTERVAL
 			((waited += ENROLL_POLL_INTERVAL))
 			check_mdm_status quiet
@@ -518,13 +619,13 @@ function enroll_in_addigy() {
 		# Let the dialog read the command before the file is emptied again
 		sleep 2
 
-		if [[ $has_intune_mdm == true ]]; then
-			write_log "WARNING: Mac enrolled back into Intune while waiting for Addigy, stopping"
+		if [[ $old_mdm_state == present ]]; then
+			write_log "WARNING: Mac enrolled back into $OLD_MDM while waiting for $NEW_MDM, stopping"
 			return 1
 		fi
 	done
 
-	write_log "Successfully enrolled in Addigy"
+	write_log "Successfully enrolled in $NEW_MDM"
 	set_progress_step "$STEP_ENROLL" success
 }
 
@@ -541,18 +642,7 @@ function wait_for_addigy_agent() {
 	write_log "Addigy agent is installed"
 }
 
-function remove_intune_agent() {
-	check_mdm_status
-	if [[ $has_addigy_mdm != true || $has_intune_mdm != false ]]; then
-		write_log "ERROR: Refusing to remove the Intune agent unless Addigy is the only MDM"
-		return 1
-	fi
-
-	log_section "Removing Intune Agent"
-	write_log "Attempt: $drop_agent_tries"
-	set_progress_step "$STEP_AGENT" wait
-
-	write_log "Removing Intune agent"
+function remove_intune_files() {
 	launchctl asuser "$user_uid" launchctl unload -w /Library/LaunchAgents/com.microsoft.intuneMDMAgent.plist >/dev/null 2>&1 || true
 	/bin/launchctl unload -w /Library/LaunchDaemons/com.microsoft.intuneMDMAgent.daemon.plist >/dev/null 2>&1 || true
 	killall IntuneMdmAgent 2>/dev/null || true
@@ -564,6 +654,35 @@ function remove_intune_agent() {
 	# Company Portal goes with Intune
 	killall "Company Portal" 2>/dev/null || true
 	rm -rf "$COMPANY_PORTAL"
+}
+
+function remove_jamf_framework() {
+	if [[ -e /usr/local/bin/jamf ]] && ! /usr/local/bin/jamf removeFramework >>"$LOG_DIRECTORY" 2>&1; then
+		write_log "WARNING: jamf removeFramework failed, check this Mac for Jamf leftovers"
+	fi
+}
+
+# From Fleet's uninstall script, without its "profiles remove" step
+function remove_fleet_agent() {
+	/bin/launchctl unload -w /Library/LaunchDaemons/com.fleetdm.orbit.plist >/dev/null 2>&1 || true
+	pkill fleet-desktop 2>/dev/null || true
+	rm -rf /Library/LaunchDaemons/com.fleetdm.orbit.plist /var/lib/orbit /usr/local/bin/orbit /var/log/orbit /opt/orbit
+	pkgutil --forget com.fleetdm.orbit.base.pkg >/dev/null 2>&1 || true
+}
+
+# Removes what any MDM but Addigy leaves behind, then reports the migration finished
+function remove_retired_agent() {
+	log_section "Removing $OLD_MDM Agent"
+	write_log "Attempt: $drop_agent_tries"
+	set_progress_step "$STEP_AGENT" wait
+
+	write_log "Removing $OLD_MDM agent"
+	# SimpleMDM uninstalls its own agent when it unenrolls
+	case "$OLD_MDM" in
+		Intune) remove_intune_files ;;
+		Jamf) remove_jamf_framework ;;
+		Fleet) remove_fleet_agent ;;
+	esac
 
 	local tries=1
 	while ! call_api finish; do
@@ -578,6 +697,20 @@ function remove_intune_agent() {
 	set_progress_step "$STEP_AGENT" success
 }
 
+function remove_old_agent() {
+	check_mdm_status
+	if [[ $new_mdm_state != present || $old_mdm_state != absent ]]; then
+		write_log "ERROR: Refusing to remove the $OLD_MDM agent unless $NEW_MDM is the only MDM"
+		return 1
+	fi
+
+	if [[ "$OLD_MDM" == Addigy ]]; then
+		remove_addigy_agent
+	else
+		remove_retired_agent
+	fi
+}
+
 ####################################
 ####        USER INTERFACE       ####
 ####################################
@@ -590,6 +723,16 @@ function step_status() {
 	fi
 }
 
+function old_agent_gone() {
+	case "$OLD_MDM" in
+		Addigy) [[ ! -d /Library/Addigy ]] ;;
+		Intune) [[ ! -d /Library/Intune && ! -d "$COMPANY_PORTAL" ]] ;;
+		Jamf) [[ ! -e /usr/local/bin/jamf ]] ;;
+		Fleet) [[ ! -e /opt/orbit && ! -e /Library/LaunchDaemons/com.fleetdm.orbit.plist ]] ;;
+		*) ! has_old_mdm ;;
+	esac
+}
+
 function start_progress_window() {
 	if [[ ! -x "$DIALOG" ]] || [[ -n "$progress_pid" ]]; then
 		return 0
@@ -600,11 +743,7 @@ function start_progress_window() {
 	local profiles_done=false enroll_done=false agent_done=false filevault_done=false
 	if ! has_old_mdm; then profiles_done=true; fi
 	if has_new_mdm; then enroll_done=true; fi
-	if [[ "$OLD_MDM" == Addigy ]]; then
-		if [[ ! -d /Library/Addigy ]]; then agent_done=true; fi
-	elif [[ ! -d /Library/Intune && ! -d "$COMPANY_PORTAL" ]]; then
-		agent_done=true
-	fi
+	if old_agent_gone; then agent_done=true; fi
 	if [[ -f "$FILEVAULT_DONE_FILE" ]]; then filevault_done=true; fi
 
 	: >"$PROGRESS_FILE"
@@ -673,20 +812,24 @@ function show_company_portal() {
 	set_progress_step "$STEP_ENROLL" wait
 
 	local pid running_seconds waited
-	while [[ $has_intune_mdm != true ]]; do
+	while ! has_new_mdm; do
 		# Launch Company Portal
 		launchctl asuser "$user_uid" sudo -u "$logged_in_user" open "$COMPANY_PORTAL"
 
 		# Poll quietly so an enrolled user doesn't wait out the whole timeout
 		waited=0
-		while [[ $has_intune_mdm != true ]] && [[ $waited -lt $COMPANY_PORTAL_TIMEOUT ]]; do
+		while ! has_new_mdm && [[ $waited -lt $COMPANY_PORTAL_TIMEOUT ]]; do
 			sleep $COMPANY_PORTAL_POLL_INTERVAL
 			((waited += COMPANY_PORTAL_POLL_INTERVAL))
 			check_mdm_status quiet
 		done
 		check_mdm_status
-		if [[ $has_intune_mdm == true ]]; then
+		if has_new_mdm; then
 			break
+		fi
+		if [[ $old_mdm_state == present ]]; then
+			write_log "WARNING: Mac enrolled back into $OLD_MDM while waiting for $NEW_MDM, stopping"
+			return 1
 		fi
 
 		# Monitor process
@@ -903,7 +1046,7 @@ function check_migration_status() {
 	fi
 
 	# Verify antivirus removal (Addigy to Intune only)
-	if [[ "$OLD_MDM" == Addigy && -e "$SOPHOS" ]]; then
+	if [[ "$OLD_MDM:$NEW_MDM" == Addigy:Intune && -e "$SOPHOS" ]]; then
 		write_log "Sophos still present, removing in background"
 		uninstall_sophos &
 	fi
@@ -918,12 +1061,12 @@ function perform_migration() {
 	# Install required components in parallel
 	write_log "Installing required components..."
 	install_swiftdialog &
-	if [[ "$OLD_MDM" == Addigy ]]; then
+	if [[ "$NEW_MDM" == Intune ]]; then
 		install_company_portal &
 	fi
 
 	# Uninstall antivirus in parallel (Addigy to Intune only)
-	if [[ "$OLD_MDM" == Addigy ]]; then
+	if [[ "$OLD_MDM:$NEW_MDM" == Addigy:Intune ]]; then
 		write_log "Uninstalling antivirus software..."
 		uninstall_sophos &
 	fi
@@ -933,49 +1076,45 @@ function perform_migration() {
 	write_log "All background tasks completed"
 
 	# The background functions only exit their own subshell on failure
-	if [[ ! -e "$DIALOG_APP" ]] || [[ "$OLD_MDM" == Addigy && ! -e "$COMPANY_PORTAL" ]]; then
+	if [[ ! -e "$DIALOG_APP" ]] || [[ "$NEW_MDM" == Intune && ! -e "$COMPANY_PORTAL" ]]; then
 		write_log "ERROR: swiftDialog or Company Portal is missing after install"
 		exit $EXIT_INSTALLATION_FAILED
 	fi
 
 	# Wait for Apple's assignment before the progress window or any removal
-	if [[ "$OLD_MDM" == Intune ]] && has_old_mdm; then
+	if [[ "$NEW_MDM" != Intune ]] && has_old_mdm; then
 		check_ade_assignment
 	fi
 
 	start_progress_window
 
+	# Leave the old MDM
 	if [[ "$OLD_MDM" == Addigy ]]; then
-		# Drop Addigy MDM profiles
 		drop_addigy_profiles
+	else
+		drop_retired_profile
+	fi
 
+	# Join the new one
+	if [[ "$NEW_MDM" == Intune ]]; then
 		# Guide user through Company Portal setup
 		show_company_portal
+	elif enroll_with_ade && [[ "$NEW_MDM" == Addigy ]]; then
+		# Wait for the agent, unless the Mac went back to the old MDM
+		wait_for_addigy_agent
+	fi
 
-		# Verify MDM status
-		check_mdm_status
+	# Verify MDM status
+	check_mdm_status
 
-		# Check migration success
-		check_migration_status
+	# Check migration success
+	check_migration_status
 
-		# Remove Addigy agent
-		remove_addigy_agent
-	else
-		# Drop Intune MDM profiles
-		drop_intune_profile
-
-		# Enroll in Addigy
-		# and wait for the agent, unless the Mac went back to Intune
-		enroll_in_addigy && wait_for_addigy_agent
-
-		# Verify MDM status
-		check_mdm_status
-
-		# Check migration success
-		check_migration_status
-
-		# Remove Intune agent and Company Portal
-		remove_intune_agent
+	# Remove the old MDM's agent. If refused, launchd runs the script again and it starts over
+	if ! remove_old_agent; then
+		rm -f "$MIGRATION_DONE_FILE"
+		sleep 60
+		exit $EXIT_MIGRATION_FAILED
 	fi
 }
 
@@ -988,13 +1127,24 @@ function main() {
 	log_section "Migration Script Started"
 	write_log "Script version: V1.1"
 
-	case "$OLD_MDM:$NEW_MDM" in
-		Addigy:Intune | Intune:Addigy) ;;
-		*)
-			write_log "ERROR: OLD_MDM and NEW_MDM must be Addigy and Intune in either order, set in migrate.sh"
-			exit $EXIT_MIGRATION_FAILED
-			;;
-	esac
+	if ! is_mdm_name "$OLD_MDM" || ! is_mdm_name "$NEW_MDM" || [[ "$OLD_MDM" == "$NEW_MDM" ]]; then
+		write_log "ERROR: OLD_MDM and NEW_MDM must be Addigy and Intune, or any other two different names from Addigy, Intune, SimpleMDM, Jamf and Fleet (set in migrate.sh)"
+		exit $EXIT_MIGRATION_FAILED
+	fi
+	if uses_server_host "$OLD_MDM" && ! is_plain_hostname "$OLD_MDM_HOST"; then
+		write_log "ERROR: OLD_MDM_HOST must be the $OLD_MDM server's hostname, set in migrate.sh"
+		exit $EXIT_MIGRATION_FAILED
+	fi
+	if uses_server_host "$NEW_MDM" && ! is_plain_hostname "$NEW_MDM_HOST"; then
+		write_log "ERROR: NEW_MDM_HOST must be the $NEW_MDM server's hostname, set in migrate.sh"
+		exit $EXIT_MIGRATION_FAILED
+	fi
+	# Overlapping hosts would make one MDM look like the other
+	if uses_server_host "$OLD_MDM" && uses_server_host "$NEW_MDM" &&
+		{ host_matches "$OLD_MDM_HOST" "$NEW_MDM_HOST" || host_matches "$NEW_MDM_HOST" "$OLD_MDM_HOST"; }; then
+		write_log "ERROR: OLD_MDM_HOST and NEW_MDM_HOST must not be the same host or one inside the other"
+		exit $EXIT_MIGRATION_FAILED
+	fi
 	write_log "Direction: $OLD_MDM to $NEW_MDM"
 
 	if [[ -z "$API_KEY" ]]; then
@@ -1026,10 +1176,10 @@ function main() {
 		perform_migration
 	else
 		write_log "Migration already completed"
-		if [[ "$OLD_MDM" == Addigy ]]; then
-			remove_addigy_agent
-		else
-			remove_intune_agent
+		# If refused, launchd tries again. The Mac isn't migrated again: it may have been moved back on purpose
+		if ! remove_old_agent; then
+			sleep 60
+			exit $EXIT_MIGRATION_FAILED
 		fi
 	fi
 

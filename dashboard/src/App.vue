@@ -61,7 +61,7 @@ async function loadFromServer() {
     <header class="masthead">
       <div>
         <h1>MdmFerry</h1>
-        <p>Mac migrations between Addigy and Intune</p>
+        <p>Mac migrations between MDMs</p>
       </div>
       <label class="button">
         Open db.json

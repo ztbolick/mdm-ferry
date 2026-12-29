@@ -20,13 +20,45 @@ if [[ -f "$targetPath" ]] && grep -q '^readonly API_URL=' "$targetPath" && ! gre
     echo "Error: API_URL is not set to an https:// address in $targetName; set it before building (see README)" >&2
     exit 1
 fi
+# Prints why the direction set in a migrate.sh can't be built, nothing if it can
+direction_error() {
+    local old new side mdm host old_host="" new_host=""
+    old=$(sed -n 's/^readonly OLD_MDM="\(.*\)"$/\1/p' "$1")
+    new=$(sed -n 's/^readonly NEW_MDM="\(.*\)"$/\1/p' "$1")
+    for mdm in "$old" "$new"; do
+        case "$mdm" in
+            Addigy | Intune | SimpleMDM | Jamf | Fleet) ;;
+            *) old="$new" ;;
+        esac
+    done
+    if [[ "$old" == "$new" ]]; then
+        echo "OLD_MDM and NEW_MDM must be two different names from Addigy, Intune, SimpleMDM, Jamf and Fleet"
+        return
+    fi
+    for side in OLD NEW; do
+        mdm="$old"
+        [[ "$side" == NEW ]] && mdm="$new"
+        [[ "$mdm" == SimpleMDM || "$mdm" == Jamf || "$mdm" == Fleet ]] || continue
+        host=$(sed -n "s/^readonly ${side}_MDM_HOST=\"\(.*\)\"$/\1/p" "$1")
+        if ! [[ "$host" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]]; then
+            echo "${side}_MDM_HOST must be the $mdm server's hostname"
+            return
+        fi
+        host=".$(echo "$host" | tr '[:upper:]' '[:lower:]')"
+        [[ "$side" == OLD ]] && old_host="$host"
+        [[ "$side" == NEW ]] && new_host="$host"
+    done
+    if [[ -n "$old_host" && -n "$new_host" ]] && [[ "$old_host" == *"$new_host" || "$new_host" == *"$old_host" ]]; then
+        echo "OLD_MDM_HOST and NEW_MDM_HOST must not be the same host or one inside the other"
+    fi
+}
 if [[ -f "$targetPath" ]] && grep -Eq '^readonly (OLD|NEW)_MDM=' "$targetPath"; then
-    oldMdm=$(sed -n 's/^readonly OLD_MDM="\(.*\)"$/\1/p' "$targetPath")
-    newMdm=$(sed -n 's/^readonly NEW_MDM="\(.*\)"$/\1/p' "$targetPath")
-    if [[ "$oldMdm $newMdm" != "Addigy Intune" && "$oldMdm $newMdm" != "Intune Addigy" ]]; then
-        echo "Error: OLD_MDM and NEW_MDM in $targetName must be Addigy and Intune (either order); set them before building (see README)" >&2
+    problem=$(direction_error "$targetPath")
+    if [[ -n "$problem" ]]; then
+        echo "Error: $problem in $targetName; set it before building (see README)" >&2
         exit 1
     fi
+    newMdm=$(sed -n 's/^readonly NEW_MDM="\(.*\)"$/\1/p' "$targetPath")
 fi
 
 # The migration itself needs no prompts: the label and file name are what the other scripts look for

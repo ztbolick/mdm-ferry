@@ -17,6 +17,15 @@ GRAPH_NAMES = ('GRAPH_TENANT_ID', 'GRAPH_CLIENT_ID', 'GRAPH_CLIENT_SECRET')
 ADDIGY_ENV = {'ADDIGY_API_TOKEN': TOKEN, 'ADDIGY_ORG_ID': 'org/1'}
 GRAPH_ENV = {'GRAPH_TENANT_ID': 'tenant-1', 'GRAPH_CLIENT_ID': 'client-1', 'GRAPH_CLIENT_SECRET': GRAPH_SECRET}
 ENV = {**ADDIGY_ENV, **GRAPH_ENV}
+SIMPLEMDM_SECRET = 'simplemdm-secret'
+JAMF_SECRET = 'jamf-secret'
+JAMF_TOKEN = 'jamf-access-token'
+FLEET_TOKEN = 'fleet-token'
+SIMPLEMDM_ENV = {'SIMPLEMDM_API_KEY': SIMPLEMDM_SECRET}
+JAMF_ENV = {'JAMF_URL': 'https://jamf.example.com/', 'JAMF_CLIENT_ID': 'jamf-client', 'JAMF_CLIENT_SECRET': JAMF_SECRET}
+FLEET_ENV = {'FLEET_URL': 'https://fleet.example.com', 'FLEET_API_TOKEN': FLEET_TOKEN}
+ALL_ENV = {**ENV, **SIMPLEMDM_ENV, **JAMF_ENV, **FLEET_ENV}
+MDM_ENV_NAMES = ('SIMPLEMDM_API_KEY', 'JAMF_URL', 'JAMF_CLIENT_ID', 'JAMF_CLIENT_SECRET', 'FLEET_URL', 'FLEET_API_TOKEN')
 SERIAL = 'C02ABC123DEF'
 ARGS = {'serial': SERIAL, 'uuid': 'UUID1', 'agent_ids': 'agent-1', 'user': 'someone', 'date': '2026-01-01T00:00:00+0000'}
 LATER = '2026-02-01T00:00:00+0000'
@@ -32,6 +41,96 @@ TOKEN_CALL = mock.call('POST', TOKEN_URL, data={'grant_type': 'client_credential
 GRAPH_SEARCH_CALL = mock.call('GET', GRAPH_BASE, headers=GRAPH_HEADERS, params={
     '$filter': "serialNumber eq '%s'" % SERIAL, '$select': 'id,serialNumber,operatingSystem'}, **GRAPH_OPTIONS)
 GRAPH_RETIRE_CALL = mock.call('POST', GRAPH_BASE + '/dev-1/retire', headers=GRAPH_HEADERS, params=None, **GRAPH_OPTIONS)
+
+# SimpleMDM, Jamf and Fleet requests
+SIMPLEMDM_BASE = 'https://a.simplemdm.com/api/v1/devices'
+SIMPLEMDM_AUTH = (SIMPLEMDM_SECRET, '')
+SIMPLEMDM_SEARCH_CALL = mock.call('GET', SIMPLEMDM_BASE, auth=SIMPLEMDM_AUTH, params={'search': SERIAL, 'limit': 100},
+                                  timeout=30, allow_redirects=False)
+SIMPLEMDM_UNENROLL_CALL = mock.call('POST', SIMPLEMDM_BASE + '/121/unenroll', auth=SIMPLEMDM_AUTH,
+                                    timeout=30, allow_redirects=False)
+JAMF_BASE = 'https://jamf.example.com'
+JAMF_HEADERS = {'Authorization': 'Bearer ' + JAMF_TOKEN}
+JAMF_TOKEN_CALL = mock.call('POST', JAMF_BASE + '/api/v1/oauth/token', data={
+    'grant_type': 'client_credentials', 'client_id': 'jamf-client', 'client_secret': JAMF_SECRET},
+    timeout=30, allow_redirects=False)
+JAMF_SEARCH_CALL = mock.call('GET', JAMF_BASE + '/api/v4/computers-inventory', headers=JAMF_HEADERS, params=[
+    ('section', 'GENERAL'), ('section', 'HARDWARE'), ('filter', 'hardware.serialNumber=="%s"' % SERIAL)],
+    timeout=30, allow_redirects=False)
+JAMF_UNENROLL_CALL = mock.call('POST', JAMF_BASE + '/api/v4/computers-inventory/1/remove-mdm-profile',
+                               headers=JAMF_HEADERS, timeout=30, allow_redirects=False)
+FLEET_BASE = 'https://fleet.example.com'
+FLEET_HEADERS = {'Authorization': 'Bearer ' + FLEET_TOKEN}
+FLEET_SEARCH_CALL = mock.call('GET', FLEET_BASE + '/api/v1/fleet/hosts', headers=FLEET_HEADERS,
+                              params={'query': SERIAL, 'per_page': 100}, timeout=30, allow_redirects=False)
+FLEET_UNENROLL_CALL = mock.call('DELETE', FLEET_BASE + '/api/v1/fleet/hosts/1/mdm', headers=FLEET_HEADERS,
+                                timeout=30, allow_redirects=False)
+
+
+def simplemdm_item(serial=SERIAL, device_id=121, mac=True):
+    model, product = ('MacBook Pro', 'MacBookPro18,3') if mac else ('iPhone 15', 'iPhone15,2')
+    return {'id': device_id, 'attributes': {'serial_number': serial, 'model_name': model, 'product_name': product}}
+
+
+def simplemdm_page(items, more=False):
+    return answer(200, body={'data': list(items), 'has_more': more})
+
+
+def jamf_item(serial=SERIAL, device_id='1'):
+    return {'id': device_id, 'hardware': {'serialNumber': serial}}
+
+
+def jamf_page(items, more=False):
+    return answer(200, body={'totalCount': len(items) + (1 if more else 0), 'results': list(items)})
+
+
+def fleet_item(serial=SERIAL, device_id=1, platform='darwin'):
+    return {'id': device_id, 'hardware_serial': serial, 'platform': platform}
+
+
+def fleet_page(items, more=False):
+    hosts = list(items)
+    if more:
+        # A full page of 100 hosts means Fleet may have more
+        hosts += [fleet_item('ZZ%06d' % number, device_id=1000 + number) for number in range(100 - len(hosts))]
+    return answer(200, body={'hosts': hosts})
+
+
+def jamf_token(code=200, body=None):
+    return answer(code, body=body if body is not None else {'access_token': JAMF_TOKEN})
+
+
+# Per MDM: whether Jamf's token step applies, the expected requests, and the builders for a search page
+MDM_CASES = {
+    'SimpleMDM': {'token': False, 'search': SIMPLEMDM_SEARCH_CALL, 'unenroll': SIMPLEMDM_UNENROLL_CALL,
+                  'item': simplemdm_item, 'page': simplemdm_page, 'ok': 202},
+    'Jamf': {'token': True, 'search': JAMF_SEARCH_CALL, 'unenroll': JAMF_UNENROLL_CALL,
+             'item': jamf_item, 'page': jamf_page, 'ok': 202},
+    'Fleet': {'token': False, 'search': FLEET_SEARCH_CALL, 'unenroll': FLEET_UNENROLL_CALL,
+              'item': fleet_item, 'page': fleet_page, 'ok': 204},
+}
+
+
+def mdm_calls(mdm, unenroll=True):
+    """The mock.call list for one retire; Jamf fetches a token before each request."""
+    case = MDM_CASES[mdm]
+    calls = []
+    for request in [case['search']] + ([case['unenroll']] if unenroll else []):
+        if case['token']:
+            calls.append(JAMF_TOKEN_CALL)
+        calls.append(request)
+    return calls
+
+
+def mdm_replies(mdm, *replies, token=None):
+    """Mock replies in the order the server makes the requests; Jamf asks for a token before each one."""
+    if not MDM_CASES[mdm]['token']:
+        return list(replies)
+    token = jamf_token() if token is None else token
+    steps = []
+    for reply in replies:
+        steps += [token, reply]
+    return steps
 
 
 def search_call(serial=SERIAL):
@@ -82,7 +181,7 @@ def load_api(directory, env=None):
     previous = os.getcwd()
     os.chdir(directory)
     # Blank every setting first so the host environment cannot leak in
-    settings = {name: '' for name in ADDIGY_NAMES + GRAPH_NAMES}
+    settings = {name: '' for name in ADDIGY_NAMES + GRAPH_NAMES + MDM_ENV_NAMES}
     settings.update(ENV if env is None else env)
     try:
         with mock.patch.dict(os.environ, settings):
@@ -96,7 +195,7 @@ class MigrationApiTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.directory = tempfile.TemporaryDirectory()
-        cls.module = load_api(cls.directory.name)
+        cls.module = load_api(cls.directory.name, ALL_ENV)
 
     @classmethod
     def tearDownClass(cls):
@@ -410,6 +509,226 @@ class MigrationApiTest(unittest.TestCase):
     def test_no_complete_set_stops_the_server(self):
         with tempfile.TemporaryDirectory() as directory, self.assertRaisesRegex(SystemExit, 'ADDIGY_API_TOKEN'):
             load_api(directory, {})
+
+    # SimpleMDM, Jamf and Fleet
+
+    def retire_with(self, mdm, search, unenroll=None, token=None, **changes):
+        replies = [search] if unenroll is None else [search, unenroll]
+        return self.run_with('retire', *mdm_replies(mdm, *replies, token=token), mdm=mdm, **changes)
+
+    def test_new_mdm_urls_lose_their_trailing_slash(self):
+        self.assertEqual(self.module.JAMF_URL, 'https://jamf.example.com')
+        self.assertEqual(self.module.FLEET_URL, 'https://fleet.example.com')
+
+    def test_retire_success_from_each_new_mdm(self):
+        for mdm, case in MDM_CASES.items():
+            with self.subTest(mdm=mdm):
+                self.module.db.truncate()
+                self.assertEqual(self.retire_with(mdm, case['page']([case['item']()]),
+                                                  unenroll=answer(case['ok']), new_mdm='Addigy'), 200)
+                self.assertEqual(self.addigy.call_args_list, mdm_calls(mdm))
+                self.assertEqual(self.module.db.all(), [self.intune_record(oldMdm=mdm, newMdm='Addigy')])
+
+    def test_retire_not_found_from_each_new_mdm(self):
+        for mdm, case in MDM_CASES.items():
+            with self.subTest(mdm=mdm):
+                self.module.db.truncate()
+                self.assertEqual(self.retire_with(mdm, case['page']([])), 404)
+                self.assertEqual(self.addigy.call_args_list, mdm_calls(mdm, unenroll=False))
+                self.assertEqual(self.module.db.all(), [])
+                self.module.db.insert(self.intune_record(oldMdm=mdm))
+                self.assertEqual(self.retire_with(mdm, case['page']([])), 200)
+                self.assertEqual(self.module.db.all(), [self.intune_record(oldMdm=mdm)])
+                self.module.db.truncate()
+                self.module.db.insert(self.intune_record(oldMdm='Intune'))
+                self.assertEqual(self.retire_with(mdm, case['page']([])), 404)
+                self.assertEqual(self.module.db.all(), [self.intune_record(oldMdm='Intune')])
+
+    def test_retire_wrong_serial_from_each_new_mdm(self):
+        # SimpleMDM and Fleet search by fuzzy match, so a longer serial is ignored; Jamf filters exactly
+        for mdm, status in (('SimpleMDM', 404), ('Fleet', 404), ('Jamf', 409)):
+            with self.subTest(mdm=mdm):
+                self.module.db.truncate()
+                case = MDM_CASES[mdm]
+                self.assertEqual(self.retire_with(mdm, case['page']([case['item'](serial=SERIAL + 'X')])), status)
+                self.assertEqual(self.addigy.call_args_list, mdm_calls(mdm, unenroll=False))
+                self.assertEqual(self.module.db.all(), [])
+
+    def test_retire_refuses_two_exact_matches_from_each_new_mdm(self):
+        pairs = (('SimpleMDM', [simplemdm_item(device_id=121), simplemdm_item(device_id=122)]),
+                 ('Jamf', [jamf_item(device_id='1'), jamf_item(device_id='2')]),
+                 ('Fleet', [fleet_item(device_id=1), fleet_item(device_id=2)]))
+        for mdm, items in pairs:
+            with self.subTest(mdm=mdm):
+                self.assertEqual(self.retire_with(mdm, MDM_CASES[mdm]['page'](items)), 409)
+                self.assertEqual(self.addigy.call_args_list, mdm_calls(mdm, unenroll=False))
+                self.assertEqual(self.module.db.all(), [])
+
+    def test_retire_refuses_more_pages_from_each_new_mdm(self):
+        for mdm, case in MDM_CASES.items():
+            with self.subTest(mdm=mdm):
+                self.assertEqual(self.retire_with(mdm, case['page']([case['item']()], more=True)), 409)
+                self.assertEqual(self.addigy.call_args_list, mdm_calls(mdm, unenroll=False))
+                self.assertEqual(self.module.db.all(), [])
+
+    def test_retire_refuses_a_device_that_is_not_a_mac(self):
+        for mdm, item in (('SimpleMDM', simplemdm_item(mac=False)), ('Fleet', fleet_item(platform='windows'))):
+            with self.subTest(mdm=mdm):
+                self.assertEqual(self.retire_with(mdm, MDM_CASES[mdm]['page']([item])), 409)
+                self.assertEqual(self.addigy.call_args_list, mdm_calls(mdm, unenroll=False))
+                self.assertEqual(self.module.db.all(), [])
+
+    def test_new_mdm_api_failures_answer_503(self):
+        for mdm, case in MDM_CASES.items():
+            failures = [answer(401), answer(500), answer(302), requests.exceptions.ConnectionError('no route')]
+            for number, failure in enumerate(failures):
+                with self.subTest(mdm=mdm, stage='search', number=number):
+                    self.assertEqual(self.retire_with(mdm, failure), 503)
+                    self.assertEqual(self.addigy.call_args_list, mdm_calls(mdm, unenroll=False))
+                    self.assertEqual(self.module.db.all(), [])
+            for number, failure in enumerate(failures):
+                with self.subTest(mdm=mdm, stage='unenroll', number=number):
+                    self.assertEqual(self.retire_with(mdm, case['page']([case['item']()]), unenroll=failure), 503)
+                    self.assertEqual(self.addigy.call_args_list, mdm_calls(mdm))
+                    self.assertEqual(self.module.db.all(), [])
+
+    def test_jamf_token_failures_answer_503(self):
+        failures = [jamf_token(401), jamf_token(500), jamf_token(302), jamf_token(body={}),
+                    jamf_token(body={'access_token': ''}), requests.exceptions.ConnectionError('no route')]
+        for number, failure in enumerate(failures):
+            with self.subTest(number=number):
+                self.assertEqual(self.retire_with('Jamf', jamf_page([jamf_item()]), token=failure), 503)
+                self.assertEqual(self.addigy.call_args_list, [JAMF_TOKEN_CALL])
+                self.assertEqual(self.module.db.all(), [])
+
+    def test_new_mdm_unexpected_bodies_answer_503(self):
+        bodies = {
+            'SimpleMDM': [{'data': [simplemdm_item(device_id='121')], 'has_more': False}, {'data': [simplemdm_item()]},
+                          {'data': [], 'has_more': 'no'}, {'data': {}, 'has_more': False},
+                          {'data': [{'id': 121}], 'has_more': False},
+                          {'data': [{'id': 121, 'attributes': {'serial_number': 5}}], 'has_more': False}, []],
+            'Jamf': [{'totalCount': 1, 'results': [jamf_item(device_id=1)]}, {'results': []},
+                     {'totalCount': 0, 'results': [jamf_item()]}, {'totalCount': 1, 'results': [{'id': '1'}]},
+                     {'totalCount': 1, 'results': {}}, {'totalCount': 1, 'results': [{'id': '1', 'hardware': {}}]}, []],
+            'Fleet': [{'hosts': [fleet_item(device_id='1')]}, {}, {'hosts': {}},
+                      {'hosts': [{'id': 1, 'hardware_serial': SERIAL}]}, {'hosts': ['1']}, []],
+        }
+        for mdm, bad_bodies in bodies.items():
+            for number, body in enumerate(bad_bodies):
+                with self.subTest(mdm=mdm, number=number):
+                    self.assertEqual(self.retire_with(mdm, answer(200, body=body)), 503)
+                    self.assertEqual(self.addigy.call_args_list, mdm_calls(mdm, unenroll=False))
+                    self.assertEqual(self.module.db.all(), [])
+
+    def test_new_mdms_answer_503_when_unconfigured(self):
+        for mdm, flag in (('SimpleMDM', 'SIMPLEMDM_CONFIGURED'), ('Jamf', 'JAMF_CONFIGURED'),
+                          ('Fleet', 'FLEET_CONFIGURED')):
+            with self.subTest(mdm=mdm), mock.patch.object(self.module, flag, False):
+                self.assertEqual(self.run_with('retire', mdm=mdm), 503)
+                self.addigy.assert_not_called()
+        self.assertEqual(self.module.db.all(), [])
+
+    def test_new_mdms_refuse_serials_not_on_the_allowlist(self):
+        for mdm in MDM_CASES:
+            with self.subTest(mdm=mdm):
+                self.assertEqual(self.run_with('retire', mdm=mdm, serial='C02ABC999XYZ'), 403)
+                self.addigy.assert_not_called()
+        self.assertEqual(self.module.db.all(), [])
+
+    def test_new_mdm_secrets_never_reach_the_log(self):
+        secrets = (SIMPLEMDM_SECRET, JAMF_SECRET, JAMF_TOKEN, FLEET_TOKEN)
+        error = requests.exceptions.ConnectionError(' '.join(secrets))
+        for mdm, case in MDM_CASES.items():
+            self.assertEqual(self.retire_with(mdm, error), 503)
+            self.assertEqual(self.retire_with(mdm, answer(401)), 503)
+            self.assertEqual(self.retire_with(mdm, case['page']([case['item']()]), unenroll=error), 503)
+        logged = str(self.log.method_calls)
+        for secret in secrets:
+            self.assertNotIn(secret, logged)
+
+    def test_finish_marks_the_record_of_each_new_mdm(self):
+        for mdm in MDM_CASES:
+            with self.subTest(mdm=mdm):
+                self.module.db.truncate()
+                self.module.db.insert(self.intune_record(oldMdm=mdm))
+                self.assertEqual(self.run_with('finish', mdm=mdm, date=LATER), 200)
+                self.assertEqual(self.module.db.all(), [self.intune_record(oldMdm=mdm, deleteTime=LATER, deleted=True)])
+        self.module.db.truncate()
+        self.module.db.insert(self.intune_record(oldMdm='Jamf'))
+        self.assertEqual(self.run_with('finish', mdm='Jamf', new_mdm='Addigy', date=LATER), 200)
+        self.assertEqual(self.module.db.all(), [self.intune_record(oldMdm='Jamf', newMdm='Addigy',
+                                                                  deleteTime=LATER, deleted=True)])
+        self.addigy.assert_not_called()
+
+    def test_retire_without_mdm_is_intune_and_stores_no_new_mdm_when_absent(self):
+        self.assertEqual(self.run_with('retire', graph_token(), graph_search(graph_device()), graph_token(),
+                                       answer(204)), 200)
+        self.assertEqual(self.addigy.call_args_list, [TOKEN_CALL, GRAPH_SEARCH_CALL, TOKEN_CALL, GRAPH_RETIRE_CALL])
+        self.assertEqual(self.module.db.all(), [self.intune_record()])
+        self.assertNotIn('newMdm', self.module.db.all()[0])
+        self.module.db.truncate()
+        self.assertEqual(self.run_with('retire', graph_token(), graph_search(graph_device()), graph_token(),
+                                       answer(204), new_mdm='Addigy'), 200)
+        self.assertEqual(self.module.db.all(), [self.intune_record(newMdm='Addigy')])
+
+    def test_unknown_or_repeated_mdm_is_refused_before_any_call(self):
+        cases = ({'mdm': 'Addigy'}, {'mdm': 'Nope'}, {'new_mdm': 'Nope'}, {'mdm': 'Jamf', 'new_mdm': 'Jamf'},
+                 {'mdm': 'Fleet', 'new_mdm': 'Fleet'}, {'new_mdm': 'Intune'})
+        for endpoint in ('retire', 'finish'):
+            for changes in cases:
+                with self.subTest(endpoint=endpoint, changes=changes):
+                    self.assertEqual(self.run_with(endpoint, **changes), 400)
+                    self.addigy.assert_not_called()
+                    self.assertEqual(self.module.db.all(), [])
+
+    def test_unenroll_and_delete_store_new_mdm_without_old_mdm(self):
+        self.assertEqual(self.run_with('unenroll', answer(200, device()), answer(204), new_mdm='Fleet'), 200)
+        self.assertEqual(self.module.db.all(), [self.record(newMdm='Fleet')])
+        self.assertNotIn('oldMdm', self.module.db.all()[0])
+        self.module.db.truncate()
+        self.assertEqual(self.run_with('delete', answer(200, device()), answer(204), new_mdm='Fleet'), 200)
+        self.assertEqual(self.module.db.all(), [self.record(unenrollTime='', deleteTime=ARGS['date'], deleted=True,
+                                                            newMdm='Fleet')])
+        self.assertNotIn('oldMdm', self.module.db.all()[0])
+
+    def test_unenroll_and_delete_refuse_bad_new_mdm(self):
+        for endpoint in ('unenroll', 'delete'):
+            for new_mdm in ('Nope', 'Addigy'):
+                with self.subTest(endpoint=endpoint, new_mdm=new_mdm):
+                    self.assertEqual(self.run_with(endpoint, new_mdm=new_mdm), 400)
+                    self.addigy.assert_not_called()
+                    self.assertEqual(self.module.db.all(), [])
+
+    def test_delete_replaces_a_jamf_record(self):
+        self.module.db.insert(self.intune_record(oldMdm='Jamf'))
+        self.assertEqual(self.run_with('delete', answer(200, device()), answer(204)), 200)
+        self.assertEqual(self.module.db.all(), [self.record(unenrollTime='', deleteTime=ARGS['date'], deleted=True)])
+
+    def test_retire_with_jamf_needs_the_api_key(self):
+        self.assertEqual(self.call('retire', key='wrong', mdm='Jamf').status_code, 401)
+        self.assertEqual(self.client.get('/retire', query_string={**ARGS, 'mdm': 'Jamf'}).status_code, 401)
+        self.addigy.assert_not_called()
+
+    def test_server_starts_with_each_new_set_alone(self):
+        for env in (SIMPLEMDM_ENV, JAMF_ENV, FLEET_ENV):
+            with self.subTest(env=sorted(env)), tempfile.TemporaryDirectory() as directory:
+                module = load_api(directory, env)
+                self.assertEqual(module.SIMPLEMDM_CONFIGURED, 'SIMPLEMDM_API_KEY' in env)
+                self.assertEqual(module.JAMF_CONFIGURED, 'JAMF_URL' in env)
+                self.assertEqual(module.FLEET_CONFIGURED, 'FLEET_URL' in env)
+                module.db.close()
+
+    def test_partial_jamf_or_fleet_set_stops_the_server(self):
+        for name in ('JAMF_URL', 'JAMF_CLIENT_ID', 'JAMF_CLIENT_SECRET', 'FLEET_URL', 'FLEET_API_TOKEN'):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                with self.assertRaisesRegex(SystemExit, name):
+                    load_api(directory, {**ALL_ENV, name: ''})
+
+    def test_non_https_jamf_or_fleet_url_stops_the_server(self):
+        for name, url in (('JAMF_URL', 'http://jamf.example.com'), ('FLEET_URL', 'http://fleet.example.com')):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                with self.assertRaisesRegex(SystemExit, name + ' must start with https://'):
+                    load_api(directory, {**ALL_ENV, name: url})
 
 
 if __name__ == '__main__':

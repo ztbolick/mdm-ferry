@@ -19,6 +19,30 @@ die() {
 	exit 1
 }
 
+# ask <variable name> <label> <saved value> <secret: yes|no>
+ask() {
+	local ask_var="$1" ask_label="$2" ask_saved="$3" ask_secret="$4" ask_prompt ask_value
+	if [[ -n "$ask_saved" ]]; then
+		ask_prompt="$ask_label (leave blank to keep the saved one): "
+	else
+		ask_prompt="$ask_label (leave blank to skip): "
+	fi
+	if [[ "$ask_secret" == yes ]]; then
+		read -rsp "$ask_prompt" ask_value || true
+		echo
+	else
+		read -rp "$ask_prompt" ask_value || true
+	fi
+	ask_value="${ask_value:-$ask_saved}"
+	if [[ "$ask_value" == *"'"* ]]; then
+		die "$ask_label can't contain a single quote (')"
+	fi
+	if [[ "$ask_value" =~ [[:cntrl:]] ]]; then
+		die "$ask_label can't contain control characters or line breaks"
+	fi
+	printf -v "$ask_var" '%s' "$ask_value"
+}
+
 if [[ $EUID -ne 0 ]]; then
 	die "run this as root: sudo bash setup_server.sh"
 fi
@@ -38,8 +62,14 @@ saved_org_id=""
 saved_graph_tenant_id=""
 saved_graph_client_id=""
 saved_graph_client_secret=""
+saved_jamf_url=""
+saved_jamf_client_id=""
+saved_jamf_client_secret=""
+saved_fleet_url=""
+saved_fleet_api_token=""
 saved_status_password=""
 saved_port=""
+saved_simplemdm_api_key=""
 if [[ -f "$ENV_FILE" ]]; then
 	while IFS= read -r line; do
 		case "$line" in
@@ -62,6 +92,30 @@ if [[ -f "$ENV_FILE" ]]; then
 			"GRAPH_CLIENT_SECRET='"*"'")
 				saved_graph_client_secret="${line#GRAPH_CLIENT_SECRET=\'}"
 				saved_graph_client_secret="${saved_graph_client_secret%\'}"
+				;;
+			"SIMPLEMDM_API_KEY='"*"'")
+				saved_simplemdm_api_key="${line#SIMPLEMDM_API_KEY=\'}"
+				saved_simplemdm_api_key="${saved_simplemdm_api_key%\'}"
+				;;
+			"JAMF_URL='"*"'")
+				saved_jamf_url="${line#JAMF_URL=\'}"
+				saved_jamf_url="${saved_jamf_url%\'}"
+				;;
+			"JAMF_CLIENT_ID='"*"'")
+				saved_jamf_client_id="${line#JAMF_CLIENT_ID=\'}"
+				saved_jamf_client_id="${saved_jamf_client_id%\'}"
+				;;
+			"JAMF_CLIENT_SECRET='"*"'")
+				saved_jamf_client_secret="${line#JAMF_CLIENT_SECRET=\'}"
+				saved_jamf_client_secret="${saved_jamf_client_secret%\'}"
+				;;
+			"FLEET_URL='"*"'")
+				saved_fleet_url="${line#FLEET_URL=\'}"
+				saved_fleet_url="${saved_fleet_url%\'}"
+				;;
+			"FLEET_API_TOKEN='"*"'")
+				saved_fleet_api_token="${line#FLEET_API_TOKEN=\'}"
+				saved_fleet_api_token="${saved_fleet_api_token%\'}"
 				;;
 			"STATUS_PASSWORD='"*"'")
 				saved_status_password="${line#STATUS_PASSWORD=\'}"
@@ -150,8 +204,33 @@ if [[ -n "$graph_tenant_id$graph_client_id$graph_client_secret" ]]; then
 	[[ -n "$graph_tenant_id" && -n "$graph_client_id" && -n "$graph_client_secret" ]] || die "the Graph tenant ID, client ID and client secret must all be set, or all left blank"
 	graph_configured=true
 fi
-if [[ "$addigy_configured" != true && "$graph_configured" != true ]]; then
-	die "enter a complete Addigy set (API token and organization ID), a complete Intune set (tenant ID, client ID and client secret), or both"
+
+ask simplemdm_api_key "SimpleMDM API key" "$saved_simplemdm_api_key" yes
+ask jamf_url "Jamf Pro URL" "$saved_jamf_url" no
+ask jamf_client_id "Jamf Pro client ID" "$saved_jamf_client_id" no
+ask jamf_client_secret "Jamf Pro client secret" "$saved_jamf_client_secret" yes
+ask fleet_url "Fleet URL" "$saved_fleet_url" no
+ask fleet_api_token "Fleet API token" "$saved_fleet_api_token" yes
+
+simplemdm_configured=false
+if [[ -n "$simplemdm_api_key" ]]; then
+	simplemdm_configured=true
+fi
+jamf_configured=false
+if [[ -n "$jamf_url$jamf_client_id$jamf_client_secret" ]]; then
+	[[ -n "$jamf_url" && -n "$jamf_client_id" && -n "$jamf_client_secret" ]] || die "the Jamf Pro URL, client ID and client secret must all be set, or all left blank"
+	[[ "$jamf_url" == https://* ]] || die "the Jamf Pro URL must start with https://"
+	jamf_configured=true
+fi
+fleet_configured=false
+if [[ -n "$fleet_url$fleet_api_token" ]]; then
+	[[ -n "$fleet_url" && -n "$fleet_api_token" ]] || die "the Fleet URL and API token must both be set, or both left blank"
+	[[ "$fleet_url" == https://* ]] || die "the Fleet URL must start with https://"
+	fleet_configured=true
+fi
+
+if [[ "$addigy_configured" != true && "$graph_configured" != true && "$simplemdm_configured" != true && "$jamf_configured" != true && "$fleet_configured" != true ]]; then
+	die "enter at least one complete set: Addigy (API token and organization ID), Intune (tenant ID, client ID and client secret), SimpleMDM (API key), Jamf Pro (URL, client ID and client secret) or Fleet (URL and API token)"
 fi
 
 if [[ -n "$saved_status_password" ]]; then
@@ -198,7 +277,7 @@ python3 -m venv "$APP_DIR/venv"
 install -d -o "$SERVICE_USER" -g "$(id -gn "$SERVICE_USER")" -m 755 "$STATE_DIR"
 if [[ -f "$SCRIPT_DIR/retire_serials.txt" ]]; then
 	install -o root -g "$(id -gn "$SERVICE_USER")" -m 640 "$SCRIPT_DIR/retire_serials.txt" "$STATE_DIR/retire_serials.txt"
-elif [[ "$graph_configured" == true && ! -f "$STATE_DIR/retire_serials.txt" ]]; then
+elif [[ ( "$graph_configured" == true || "$simplemdm_configured" == true || "$jamf_configured" == true || "$fleet_configured" == true ) && ! -f "$STATE_DIR/retire_serials.txt" ]]; then
 	echo "Note: there is no retire_serials.txt beside this script, so /retire refuses every Mac until $STATE_DIR/retire_serials.txt exists."
 fi
 
@@ -211,6 +290,15 @@ trap 'rm -f "$env_tmp"' EXIT
 	fi
 	if [[ "$graph_configured" == true ]]; then
 		printf "GRAPH_TENANT_ID='%s'\nGRAPH_CLIENT_ID='%s'\nGRAPH_CLIENT_SECRET='%s'\n" "$graph_tenant_id" "$graph_client_id" "$graph_client_secret"
+	fi
+	if [[ "$simplemdm_configured" == true ]]; then
+		printf "SIMPLEMDM_API_KEY='%s'\n" "$simplemdm_api_key"
+	fi
+	if [[ "$jamf_configured" == true ]]; then
+		printf "JAMF_URL='%s'\nJAMF_CLIENT_ID='%s'\nJAMF_CLIENT_SECRET='%s'\n" "$jamf_url" "$jamf_client_id" "$jamf_client_secret"
+	fi
+	if [[ "$fleet_configured" == true ]]; then
+		printf "FLEET_URL='%s'\nFLEET_API_TOKEN='%s'\n" "$fleet_url" "$fleet_api_token"
 	fi
 	printf "PORT=%s\n" "$port"
 	if [[ -n "$status_password" ]]; then

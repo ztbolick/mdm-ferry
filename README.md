@@ -6,7 +6,17 @@ MdmFerry moves computers from one MDM to another as seamlessly as possible: no w
 
 Switching MDMs shouldn't mean wiping computers, collecting them from users or fixing them one at a time. The goal of this project is to move a computer from any MDM to any other seamlessly: it leaves the old MDM, joins the new one and cleans up after itself, while the user keeps their files and account.
 
-Today it supports Macs moving between Addigy and Intune, in either direction. Other MDMs aren't supported yet.
+Today it supports Macs moving between Addigy, Intune, SimpleMDM, Jamf Pro and Fleet, from any one of them to any other.
+
+| MDM | Name in `migrate.sh` | Also needs |
+|---|---|---|
+| Addigy | `Addigy` | |
+| Intune | `Intune` | |
+| SimpleMDM | `SimpleMDM` | The server's hostname |
+| Jamf Pro 11.30 or newer | `Jamf` | The server's hostname |
+| Fleet | `Fleet` | The server's hostname |
+
+> **SimpleMDM, Jamf Pro and Fleet support is built from public API docs and covered by automated tests, but has NOT been piloted against live tenants. Pilot it first.** See [SimpleMDM, Jamf Pro and Fleet](docs/other-mdms.md).
 
 ## Description
 
@@ -27,26 +37,34 @@ MdmFerry answers those with one bash script on the Mac, a small web server that 
 
 You pick the direction once, with `OLD_MDM` and `NEW_MDM` in `mac/migrate.sh`.
 
-| Step | Addigy to Intune | Intune to Addigy |
+A migration is "leave the old MDM", then "join the new one".
+
+| Old MDM | Leave it | Clean up once in the new one |
 |---|---|---|
-| Before leaving | Installs Company Portal, removes Sophos | Waits until Apple Business has the Mac assigned to Addigy |
-| Leave the old MDM | Server deletes the device through Addigy's API | Server retires the device through Microsoft Graph |
-| Join the new MDM | User signs in to Company Portal | User approves the Apple Business (ADE) enrollment |
-| Clean up | Removes the Addigy agent | Removes the Intune agent and Company Portal |
-| FileVault | Off, then Intune turns it on and escrows the key | Off, then Addigy turns it on and escrows the key |
-| Finish | Restart | Restart |
+| Addigy | Server deletes the device through Addigy's API | Removes the Addigy agent |
+| Intune | Server retires the device through Microsoft Graph | Removes the Intune agent and Company Portal |
+| SimpleMDM | Server unenrolls the device | Nothing, unenrolling removes the agent |
+| Jamf Pro | Server sends Remove MDM Profile | Runs `jamf removeFramework` |
+| Fleet | Server turns MDM off for the host | Removes fleetd (Orbit) |
+
+| New MDM | Before leaving the old one | Join it |
+|---|---|---|
+| Intune | Installs Company Portal | User signs in to Company Portal |
+| Any other | Waits until Apple Business has the Mac assigned to it | User approves the Apple Business (ADE) enrollment |
+
+Then FileVault is turned off, the new MDM turns it on again and escrows the key, and the Mac restarts. Addigy to Intune also removes Sophos.
 
 ## What's in the repo
 
 | Path | What it does |
 |---|---|
-| `mac/migrate.sh` | The migration itself, both directions |
+| `mac/migrate.sh` | The migration itself, every direction |
 | `mac/user_prompt.sh` | The prompt users see before it starts (installed on Macs as `userPrompt.sh`) |
 | `mac/redo_filevault.sh` | Makes a migrated Mac go through the FileVault step again |
 | `mac/test_migrate.sh` | Tests for `migrate.sh` |
 | `build/build_migration_package.sh` | Wraps `migrate.sh` into a pkg with a LaunchDaemon |
 | `build/build_prompt_packages.sh` | Builds the prompt packages, with the migration pkg inside |
-| `server/migration_api.py` | The web server that calls Addigy and Microsoft Graph |
+| `server/migration_api.py` | The web server that calls the MDMs |
 | `server/setup_server.sh` | Installs the web server on Ubuntu |
 | `server/test_migration_api.py` | Tests for the web server |
 | `dashboard/` | [The dashboard](dashboard/README.md) |
@@ -57,9 +75,15 @@ You pick the direction once, with `OLD_MDM` and `NEW_MDM` in `mac/migrate.sh`.
 
 * A server for the web part: Ubuntu 22.04 or 24.04 with a static public IP, a domain and HTTPS
 * A Mac to build the packages on
-* Macs on macOS 12 or newer. Users need to be local admins to go to Addigy
-* For Addigy to Intune: an Addigy API token, and Intune licenses for your users
-* For Intune to Addigy: Macs in Apple Business, and an Entra app registration
+* Macs on macOS 12 or newer. Users need to be local admins to join any MDM except Intune (ADE enrollment)
+* To join Intune: Intune licenses for your users
+* To join any other MDM: Macs in Apple Business, assigned to that MDM
+* To leave an MDM, its API credentials on the server:
+	* Addigy: an API token with View Devices and Delete Devices
+	* Intune: an Entra app registration
+	* SimpleMDM: an API key
+	* Jamf Pro **11.30 or newer**: an API client with Read Computers and Send Computer Unmanage Command
+	* Fleet: an API-only user with the Maintainer role
 * Node.js if you want to run the dashboard
 
 ## Quick start
@@ -70,7 +94,7 @@ cd mdm-ferry
 ```
 
 ### 1. Set the flags and keys
-**`API_KEY`, `API_URL`, `OLD_MDM` and `NEW_MDM` are empty in this repo and must be set before you build or run anything.**
+**`API_KEY`, `API_URL`, `OLD_MDM`, `NEW_MDM`, `OLD_MDM_HOST` and `NEW_MDM_HOST` are empty in this repo. Set them before you build or run anything (the hosts only for SimpleMDM, Jamf and Fleet).**
 
 `API_KEY` is the password between the Macs and your web server.
 
@@ -82,12 +106,12 @@ cd mdm-ferry
 
 4. Put your web server's address in `API_URL` at the top of `mac/migrate.sh`, for example `readonly API_URL="https://migration.example.com"`. It must start with `https://`, have a valid certificate and no trailing slash (see [the server setup](docs/server.md#setting-it-up)).
 
-`OLD_MDM` and `NEW_MDM` pick the direction. Set both at the top of `mac/migrate.sh` to one of these pairs:
+`OLD_MDM` and `NEW_MDM` pick the direction.
 
-5. `readonly OLD_MDM="Addigy"` and `readonly NEW_MDM="Intune"` for Addigy to Intune
-	* `readonly OLD_MDM="Intune"` and `readonly NEW_MDM="Addigy"` for [Intune to Addigy](docs/intune-to-addigy.md)
+5. Set both at the top of `mac/migrate.sh` to two different names from `Addigy`, `Intune`, `SimpleMDM`, `Jamf` and `Fleet`, for example `readonly OLD_MDM="Jamf"` and `readonly NEW_MDM="Intune"`
+6. For each side that is SimpleMDM, Jamf or Fleet, set `OLD_MDM_HOST` or `NEW_MDM_HOST` to the MDM server's hostname or parent domain, for example `yourcompany.jamfcloud.com` or `simplemdm.com`. To find it, run `profiles status -type enrollment` on an enrolled Mac and read the `MDM server` line
 
-If `API_KEY` is empty, the package builds, `setup_server.sh`, `migration_api.py` and `migrate.sh` all stop with an error. If `API_URL` is empty or not `https://`, the package builds and `migrate.sh` stop with an error. If `OLD_MDM` and `NEW_MDM` are empty or not one of those pairs, `build_migration_package.sh`, `build_prompt_packages.sh` and `user_prompt.sh` stop with an error, and `migrate.sh` logs the error and exits before it changes anything. Don't commit `API_KEY` or `API_URL`. The built packages contain them too, so `.pkg` files are ignored by git and you build your own.
+If `API_KEY` is empty, the package builds, `setup_server.sh`, `migration_api.py` and `migrate.sh` all stop with an error. If `API_URL` is empty or not `https://`, the package builds and `migrate.sh` stop with an error. If `OLD_MDM` and `NEW_MDM` are not two different names from that list, or a needed host is missing or isn't a plain hostname, the package builds stop with an error and `migrate.sh` logs it and exits before it changes anything. `user_prompt.sh` stops on a bad pair of names. Don't commit `API_KEY` or `API_URL`. The built packages contain them too, so `.pkg` files are ignored by git and you build your own.
 
 ### 2. Set up the server
 Copy `migration_api.py`, `requirements.txt` and `setup_server.sh` from `server/` to an Ubuntu box, run `sudo bash setup_server.sh` there and put HTTPS in front of it. Tokens, permissions and the rest are in [docs/server.md](docs/server.md).
@@ -101,7 +125,7 @@ bash build/build_prompt_packages.sh
 Everything lands in `dist/`. Which prompt package to pick, and how the schedule works, is in [the prompt packages](docs/addigy-to-intune.md#the-prompt-packages).
 
 ### 4. Deploy
-Pilot on a few Macs first. Then push a prompt package from the MDM you're leaving: [Addigy](docs/addigy-to-intune.md#deployment-options) or [Intune](docs/intune-to-addigy.md#f-set-the-flags-build-and-push-from-intune).
+Pilot on a few Macs first. Then push a prompt package from the MDM you're leaving: [Addigy](docs/addigy-to-intune.md#deployment-options), [Intune](docs/intune-to-addigy.md#f-set-the-flags-build-and-push-from-intune), or SimpleMDM, Jamf Pro and Fleet (see [their guide](docs/other-mdms.md)).
 
 ### 5. Watch it
 Run the dashboard with `npm install` and `npm run dev` in `dashboard/`, then use **Load from server** ([the status page](docs/server.md#the-status-page)).
@@ -114,16 +138,17 @@ Run the dashboard with `npm install` and `npm run dev` in `dashboard/`, then use
 `API_KEY` is inside every package and a local admin can read it. Read [what that means](docs/server.md#the-api-key-on-the-macs).
 
 ## Running the tests
-The API tests use stdlib `unittest` with the Addigy and Graph calls mocked. They run against a temporary copy of `migration_api.py`, so they don't need a real key, Addigy token or Graph secret, and don't touch your `db.json`.
+The API tests use stdlib `unittest` with the MDM calls mocked. They run against a temporary copy of `migration_api.py`, so they don't need a real key, Addigy token or Graph secret, and don't touch your `db.json`.
 ```
 python3 -m venv .venv
 .venv/bin/pip install -r server/requirements.txt
 (cd server && ../.venv/bin/python -m unittest test_migration_api)
 ```
 
-The migration script has a simulation that runs `migrate.sh` for both directions with fake commands. It doesn't touch the Mac.
+The migration script has a simulation that runs `migrate.sh` in several directions with fake commands. It doesn't touch the Mac.
 ```
-bash mac/test_migrate.sh
+bash mac/test_migrate.sh            # everything, takes a few minutes
+bash mac/test_migrate.sh s11 s12    # only these scenarios
 ```
 
 ## Logging
@@ -138,6 +163,7 @@ The service logs to the system journal, `sudo journalctl -u mdmferry -f` and you
 ## Docs
 * [Addigy to Intune](docs/addigy-to-intune.md): building, prompt packages, schedule, FileVault, troubleshooting
 * [Intune to Addigy](docs/intune-to-addigy.md): the steps in order, pilot checklist, troubleshooting
+* [SimpleMDM, Jamf Pro and Fleet](docs/other-mdms.md): credentials, leaving and joining, pilot risks
 * [The server](docs/server.md): setup, tokens, the partial serial hazard, the status page
 
 ## Authors
@@ -151,6 +177,8 @@ The service logs to the system journal, `sudo journalctl -u mdmferry -f` and you
 
 ## Version History
 
+* Unreleased
+    * SimpleMDM, Jamf Pro and Fleet, from and to any supported MDM (see [CHANGELOG.md](CHANGELOG.md))
 * 1.1
     * Both directions: Addigy to Intune and Intune to Addigy (see [CHANGELOG.md](CHANGELOG.md))
 * 1.0

@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# Filled in from migrate.sh by build_prompt_packages.sh: Addigy/Intune or Intune/Addigy
+# Filled in from migrate.sh by build_prompt_packages.sh: two different names from Addigy, Intune, SimpleMDM, Jamf and Fleet
 OLD_MDM=""
 NEW_MDM=""
 
@@ -16,11 +16,10 @@ REMIND_INTERVAL=86400
 MIGRATION_PKG="/Library/MdmFerry/MigrateTo${NEW_MDM}Forced_1.1.pkg"
 
 FORCED_TIMEOUT=900
-# Intune to Addigy keeps its state in its own folder so a Mac can go back later
-if [[ "$NEW_MDM" == "Addigy" ]]; then
-	STATE_DIR="/Library/Application Support/MdmFerry/IntuneToAddigy"
-else
-	STATE_DIR="/Library/Application Support/MdmFerry"
+# Same folder as migrate.sh: every direction but Addigy to Intune has its own, so a Mac can go back later
+STATE_DIR="/Library/Application Support/MdmFerry"
+if [[ "$OLD_MDM $NEW_MDM" != "Addigy Intune" ]]; then
+	STATE_DIR="$STATE_DIR/${OLD_MDM}To${NEW_MDM}"
 fi
 START_FILE="$STATE_DIR/promptStart.txt"
 DAY=86400
@@ -34,11 +33,12 @@ function migrationStarted() {
 	[ -e "$STATE_DIR/migrationDone.txt" ] && return 0
 	# The daemon plist is left behind after a finished migration, so it only counts for this direction
 	[ -e "/Library/LaunchDaemons/com.mdmferry.intunemigration.plist" ] || return 1
-	if [[ "$NEW_MDM" == "Addigy" ]]; then
-		grep -qx 'readonly NEW_MDM="Addigy"' /Library/MdmFerry/migrate.sh
-	else
-		! grep -qx 'readonly NEW_MDM="Addigy"' /Library/MdmFerry/migrate.sh
+	if grep -qx "readonly OLD_MDM=\"$OLD_MDM\"" /Library/MdmFerry/migrate.sh &&
+		grep -qx "readonly NEW_MDM=\"$NEW_MDM\"" /Library/MdmFerry/migrate.sh; then
+		return 0
 	fi
+	# An older Addigy to Intune migrate.sh may not have the values
+	[[ "$OLD_MDM $NEW_MDM" == "Addigy Intune" ]] && ! grep -q '^readonly NEW_MDM=' /Library/MdmFerry/migrate.sh
 }
 
 function waitForConsoleUser() {
@@ -136,11 +136,11 @@ function secondsToNextStage() {
 # showDialog <stage> [timer seconds]
 function showDialog() {
 	local stage="$1"
-	local name="Microsoft InTune" title="InTune"
-	if [[ "$NEW_MDM" == "Addigy" ]]; then
-		name="Addigy"
-		title="Addigy"
-	fi
+	local name="$NEW_MDM" title="$NEW_MDM"
+	case "$NEW_MDM" in
+		Intune) name="Microsoft Intune" ;;
+		Jamf) name="Jamf Pro" title="Jamf Pro" ;;
+	esac
 	local message="A migration into $name is required. The process usually takes 10 minutes and requires a restart."
 	local args=(--title "Migrate to $title" --icon "SF=arrow.triangle.2.circlepath" --button1text "Now" --ontop)
 
@@ -257,8 +257,15 @@ case "$MIGRATION_MODE" in
 		;;
 esac
 
-if [[ "$OLD_MDM $NEW_MDM" != "Addigy Intune" && "$OLD_MDM $NEW_MDM" != "Intune Addigy" ]]; then
-	echo "OLD_MDM and NEW_MDM must be Addigy and Intune (either order), got: '$OLD_MDM' '$NEW_MDM'"
+bad_mdm=""
+for mdm in "$OLD_MDM" "$NEW_MDM"; do
+	case "$mdm" in
+		Addigy | Intune | SimpleMDM | Jamf | Fleet) ;;
+		*) bad_mdm=true ;;
+	esac
+done
+if [[ -n "$bad_mdm" || "$OLD_MDM" == "$NEW_MDM" ]]; then
+	echo "OLD_MDM and NEW_MDM must be two different names from Addigy, Intune, SimpleMDM, Jamf and Fleet, got: '$OLD_MDM' '$NEW_MDM'"
 	exit 1
 fi
 
